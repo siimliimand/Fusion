@@ -767,6 +767,46 @@ fields and `/api/health` is 200 post-restart.
 File-scoped vitest; host verification via `systemctl show` + health check recorded in the task
 log. Changeset: `minor`, `feature`.
 
+### Implementation reality (KB-003, landed 2026-11-06)
+
+```
+FNXC:SdNotifyWatchdog 2026-11-05-22:16:
+Implementation reality for the FIX-12b design above (app side landed to main 2026-11-06;
+host side operator-applied per the KB-003 runbook; recorded by KB-012).
+
+- What shipped (app side): `packages/cli/src/sd-notify.ts` — a dependency-free sd_notify
+  helper (stdlib `node:child_process` only), active ONLY when `process.env.NOTIFY_SOCKET` is
+  set and non-empty; dev machines, tests, Electron desktop, containers, and non-systemd hosts
+  get a complete no-op (no child process, no timer, no output). It sends `READY=1` once the
+  real HTTP server is listening (never before — a `Type=notify` start job waits for READY and
+  would time out) and `WATCHDOG=1` every 30 s from an unref'd, idempotent `setInterval`. It is
+  wired into exactly the three real-server listening paths — `commands/dashboard.ts` (inside
+  the genuine `server.on("listening")` handler; the EADDRINUSE rebind path only reaches it
+  after a real bind), `commands/serve.ts`, and `commands/daemon.ts`; `desktop.ts` and
+  `migration-holding-server.ts` are asserted unwired by `sd-notify-callsites.test.ts`.
+  Best-effort contract: the first send error logs ONE `console.warn("[sd-notify] ...")` and
+  disables further sends for the process lifetime; it never throws into the boot path, and
+  successful sends log nothing.
+- DEVIATION from the design above: this section's "datagram writes" wording assumed
+  `node:dgram`, but Node v22.14.0's `node:dgram` has NO AF_UNIX datagram support (verified:
+  `ERR_SOCKET_BAD_PORT` on a unix-path send), so each send EXECs `/usr/bin/systemd-notify` —
+  the canonical sd_notify client performs the raw datagram. Still zero npm dependencies.
+- Host-side consequence: `Type=notify` implies `NotifyAccess=main`, which refuses messages
+  from the short-lived `systemd-notify` child processes (and from a `runDashboardSupervised`
+  respawn child), so the unit edit adds `NotifyAccess=all` alongside `Type=notify` +
+  `WatchdogSec=180` (byte-identical otherwise; `Restart=on-failure`, `RestartSec=5`,
+  `TimeoutStopSec=45` and stop semantics unchanged). The app side landed 2026-11-06; the host
+  unit edit is operator-applied per the privileged runbook in the KB-003 task documents
+  (document key `deploy`), which includes the mandatory primary-checkout build + grep fence
+  (`dist/bin.js` must contain systemd-notify) BEFORE the unit edit.
+- Fence honored: host `WatchdogSec` (180 s) ≥ 6× the 30 s ping interval, so a single slow GC
+  never restarts the service; only a genuine multi-minute loop stall does.
+- Tests: `packages/cli/src/__tests__/sd-notify.test.ts` (8 scenarios via a DI exec seam +
+  fake timers — no real sockets, children, or waits); reachability pinned by
+  `packages/cli/src/__tests__/sd-notify-callsites.test.ts`. Changeset:
+  `.changeset/kb-003-sd-notify-watchdog.md` (`@runfusion/fusion` minor / feature).
+```
+
 ---
 
 ## FIX-12 (P1) — Suspended plan-review continuations starve behind the intake firehose
