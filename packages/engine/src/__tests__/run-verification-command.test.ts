@@ -246,6 +246,44 @@ describe("runVerificationCommand", { timeout: 30000 }, () => {
     ])("passes targeted or non-test command %s", (command) => {
       expect(detectMarathonVerification(command, "package").isMarathon).toBe(false);
     });
+
+    /*
+     * FNXC:Verification 2026-12-08-10:27:
+     * KB-060 invariant: the untargeted scripts-suite sweep is marathon-classified regardless of scope or
+     * invocation prefix, and ANY forwarded target argument (file or directory) makes it targeted and
+     * never marathon — including the previously false-positive workspace scope where the `\btest\b`
+     * word boundary matched inside `test:scripts`. The trailing `--` row stays a bare sweep because
+     * scripts/run-script-tests.mjs filters the separator out of argv before deciding targeted vs glob.
+     */
+    const scopes = ["package", "workspace", undefined] as const;
+    const bareSweepCommands = [
+      "pnpm test:scripts",
+      "pnpm run test:scripts",
+      "pnpm -w test:scripts",
+      "node scripts/run-script-tests.mjs",
+      "node ./scripts/run-script-tests.mjs",
+      "pnpm test:scripts --",
+    ];
+    const targetedScriptCommands = [
+      "pnpm test:scripts -- scripts/__tests__/run-script-tests.test.mjs",
+      "node scripts/run-script-tests.mjs scripts/__tests__/run-script-tests.test.mjs",
+      "pnpm run test:scripts -- scripts/__tests__/x.test.mjs",
+      "pnpm test:scripts -- scripts/__tests__/fixtures",
+    ];
+
+    it.each(bareSweepCommands.flatMap((command) => scopes.map((scope) => [command, scope] as const)))
+    ("flags bare scripts sweep %j under %s scope", (command, scope) => {
+      const detection = detectMarathonVerification(command, scope);
+
+      expect(detection.isMarathon).toBe(true);
+      expect(detection.reason).toContain("bare scripts test sweep");
+      expect(detection.guidance).toContain("allowFullSuite");
+    });
+
+    it.each(targetedScriptCommands.flatMap((command) => scopes.map((scope) => [command, scope] as const)))
+    ("passes forwarded targeted scripts command %j under %s scope", (command, scope) => {
+      expect(detectMarathonVerification(command, scope).isMarathon).toBe(false);
+    });
   });
 
   describe("tool verification budgets and marathon caps", () => {
@@ -381,6 +419,78 @@ describe("runVerificationCommand", { timeout: 30000 }, () => {
       expect(allowedText).toContain("allowFullSuite=true acknowledged");
       expect(allowed.details).toEqual(expect.objectContaining({ success: true, timedOut: false }));
       expect(recordActivity).toHaveBeenCalled();
+    });
+
+    /*
+     * FNXC:Verification 2026-12-08-10:27:
+     * KB-060 tool-boundary pins: the bare scripts sweep (the KB-038 unexplained-kill shape) engages the
+     * soft cap from its package default budget, allowFullSuite=true acknowledges it explicitly, and the
+     * KB-058 documented forwarded targeted lane stays uncapped under workspace scope — the exact
+     * invocation that was falsely soft-capped before the workspace-heuristic exemption.
+     */
+    itPosix("soft-caps the bare scripts test sweep from the package default budget", async () => {
+      const onVerificationStart = vi.fn();
+      const tool = createRunVerificationTool({
+        worktreePath: tempDir,
+        rootDir: workspaceRoot,
+        taskId: "FN-6608",
+        recordActivity: vi.fn(),
+        onVerificationStart,
+        onVerificationEnd: vi.fn(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+
+      const result = await tool.execute("call-scripts-sweep-cap", { command: "pnpm() { echo pulse; }; pnpm test:scripts", scope: "package" });
+
+      const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+      expect(onVerificationStart).toHaveBeenCalledWith(MARATHON_SOFT_CAP_SEC * 1000);
+      expect(text).toContain("marathon verification detected");
+      expect(text).toContain(BOUNDED_VERIFICATION_GUIDANCE);
+    });
+
+    itPosix("acknowledges the bare scripts test sweep when allowFullSuite is provided", async () => {
+      const onVerificationStart = vi.fn();
+      const tool = createRunVerificationTool({
+        worktreePath: tempDir,
+        rootDir: workspaceRoot,
+        taskId: "FN-6608",
+        recordActivity: vi.fn(),
+        onVerificationStart,
+        onVerificationEnd: vi.fn(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+
+      const result = await tool.execute(
+        "call-scripts-sweep-allowed",
+        { command: "pnpm() { echo pulse; }; pnpm test:scripts", scope: "package", timeoutSec: 600, allowFullSuite: true },
+      );
+
+      const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+      expect(onVerificationStart).toHaveBeenCalledWith(600_000);
+      expect(text).toContain("allowFullSuite=true acknowledged");
+      expect(result.details).toEqual(expect.objectContaining({ success: true, timedOut: false }));
+    });
+
+    itPosix("leaves the workspace-scoped forwarded targeted scripts command uncapped", async () => {
+      const onVerificationStart = vi.fn();
+      const tool = createRunVerificationTool({
+        worktreePath: tempDir,
+        rootDir: workspaceRoot,
+        taskId: "FN-6608",
+        recordActivity: vi.fn(),
+        onVerificationStart,
+        onVerificationEnd: vi.fn(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+
+      const result = await tool.execute(
+        "call-scripts-targeted-uncapped",
+        { command: "pnpm() { echo pulse; }; pnpm test:scripts -- scripts/__tests__/x.test.mjs", scope: "workspace", timeoutSec: 600 },
+      );
+
+      const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+      expect(onVerificationStart).toHaveBeenCalledWith(600_000);
+      expect(text).not.toContain("marathon verification detected");
     });
   });
 

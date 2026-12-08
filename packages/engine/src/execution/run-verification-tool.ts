@@ -127,6 +127,33 @@ function isRootPnpmTest(tokens: string[]): boolean {
     || (nonFlagTokens.length === 2 && nonFlagTokens[0] === "run" && nonFlagTokens[1] === "test");
 }
 
+/*
+FNXC:Verification 2026-12-08-10:27:
+Index of the scripts-suite runner token: either the package-script name (`test:scripts`) or the
+runner entrypoint itself (`scripts/run-script-tests.mjs`). The suffix match keeps the predicate
+separator-agnostic (`./`-prefixed and Windows backslash paths both resolve), mirroring how
+`tokenLooksLikeFileScopedVitest` matches `vitest`/`/vitest`.
+*/
+function findScriptTestRunnerIndex(tokens: string[]): number {
+  return tokens.findIndex((token) => token === "test:scripts" || token.endsWith("run-script-tests.mjs"));
+}
+
+/*
+FNXC:Verification 2026-12-08-10:27:
+A forwarded target argument is a token after the runner that is neither the `--` separator nor a
+flag. This matches scripts/run-script-tests.mjs's own contract (`argv.slice(2)` filtered of `--`,
+existence-validated, files AND directories accepted): a flags-only or `--`-only tail still runs
+the untargeted glob sweep, while any real path or directory makes the invocation targeted.
+*/
+function hasForwardedTargetArg(tokens: string[], runnerIndex: number): boolean {
+  return tokens.slice(runnerIndex + 1).some((token) => token !== "--" && !token.startsWith("-"));
+}
+
+function isBareScriptTestSweep(tokens: string[]): boolean {
+  const runnerIndex = findScriptTestRunnerIndex(tokens);
+  return runnerIndex >= 0 && !hasForwardedTargetArg(tokens, runnerIndex);
+}
+
 export interface MarathonDetection {
   isMarathon: boolean;
   reason?: string;
@@ -137,11 +164,25 @@ export function detectMarathonVerification(command: string, scope?: "package" | 
   const guidance = `${BOUNDED_VERIFICATION_GUIDANCE} Use allowFullSuite: true only when a genuinely full run is required.`;
   const compact = command.replace(/\s+/g, " ").trim();
   const tokens = shellSplit(command) ?? [];
+  // Computed once: -1 means the command does not invoke the scripts-suite runner at all, in which case
+  // the forwarded-args exemption below must NOT fire (the slice from -1 would scan every token).
+  const scriptRunnerIndex = findScriptTestRunnerIndex(tokens);
 
   /*
    * FNXC:Verification 2026-06-17-14:48:
    * Marathon detection is intentionally token/regex based so it catches the costly invocation shapes that caused stuck-loop requeues without executing shell expansions.
    * Positive patterns: root `pnpm test`/`pnpm -w test`, `test:full`, `verify:workspace`, whole-package `pnpm --filter <pkg> test`, and loop/repeat wrappers around pnpm/npm/vitest test runners.
+   *
+   * FNXC:Verification 2026-12-08-10:27:
+   * Added positive pattern: the bare scripts test sweep — `pnpm test:scripts` (or its identical expansion
+   * `node scripts/run-script-tests.mjs`) with NO forwarded target argument — which runs ~90 suites sequentially
+   * and blew past the 120s MARATHON_SOFT_CAP_SEC during KB-038, where the run was killed mid-run with no
+   * marathon warning and orphaned probe fixtures on disk. The pattern must stay strictly BEFORE the
+   * workspace-scope heuristic so its accurate reason wins when `scope === "workspace"` (the heuristic's
+   * `\btest\b` word boundary also matches inside `test:scripts`). The workspace heuristic gains a
+   * forwarded-args exemption because the KB-058 documented targeted lane
+   * (`pnpm test:scripts -- scripts/__tests__/<guard>.test.mjs`, see docs/testing.md "Targeted commands")
+   * must stay uncapped under every scope.
    */
   if (tokens.length > 0 && isRootPnpmTest(tokens)) {
     return { isMarathon: true, reason: "root workspace test suite (`pnpm test`) is a marathon verification command", guidance };
@@ -149,6 +190,17 @@ export function detectMarathonVerification(command: string, scope?: "package" | 
 
   if (/\bpnpm\b(?:\s+[-\w=:@/.]+)*\s+(?:run\s+)?(?:test:full|verify:workspace)\b/.test(compact)) {
     return { isMarathon: true, reason: "full workspace verification script is a marathon command", guidance };
+  }
+
+  // FNXC:Verification 2026-12-08-10:27: bare scripts sweep (no forwarded target after the runner) is a
+  // marathon across every scope and both invocation prefixes; ordered before the workspace heuristic so
+  // this accurate reason wins where the `\btest\b` word boundary also matches inside `test:scripts`.
+  if (isBareScriptTestSweep(tokens)) {
+    return {
+      isMarathon: true,
+      reason: "bare scripts test sweep (`pnpm test:scripts` / `node scripts/run-script-tests.mjs` with no file arguments) is a marathon verification command",
+      guidance,
+    };
   }
 
   const filterIndex = tokens.findIndex((token) => token === "--filter" || token === "-F");
@@ -174,7 +226,15 @@ export function detectMarathonVerification(command: string, scope?: "package" | 
     return { isMarathon: true, reason: "&& chain repeats test runner invocations", guidance };
   }
 
-  if (scope === "workspace" && /\bpnpm\b\s+(?:run\s+)?test\b/.test(compact) && !tokenLooksLikeFileScopedVitest(tokens)) {
+  if (
+    scope === "workspace"
+    && /\bpnpm\b\s+(?:run\s+)?test\b/.test(compact)
+    && !tokenLooksLikeFileScopedVitest(tokens)
+    // FNXC:Verification 2026-12-08-10:27: a scripts-runner invocation with forwarded targets is the
+    // KB-058 documented targeted lane — never a marathon, regardless of scope. The bare sweep is
+    // already handled above by isBareScriptTestSweep with the accurate reason.
+    && !(scriptRunnerIndex >= 0 && hasForwardedTargetArg(tokens, scriptRunnerIndex))
+  ) {
     return { isMarathon: true, reason: "workspace-scoped test command is likely a full suite", guidance };
   }
 
@@ -973,7 +1033,7 @@ export function createRunVerificationTool(
       "Run a verification command (tests, lint, build, typecheck) with timeout and progress " +
       "heartbeat protection. Verification is bounded by default: project verificationCommandTimeoutMs when set, " +
       "otherwise 300s for package scope and 900s for workspace scope, with an 1800s hard cap. " +
-      "Marathon invocations (pnpm test, test:full, verify:workspace, whole-package tests, repeat loops) " +
+      "Marathon invocations (pnpm test, test:full, verify:workspace, whole-package tests, bare pnpm test:scripts sweeps, repeat loops) " +
       "are soft-capped unless allowFullSuite=true is explicitly provided. Use this instead of bash for any " +
       "pnpm/npm test/lint/build commands.",
     parameters: runVerificationParams,

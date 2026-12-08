@@ -1028,6 +1028,8 @@ pnpm test:scripts -- scripts/__tests__/<guard>.test.mjs
 
 Bare `pnpm test:scripts` (no file arguments) sweeps every scripts suite sequentially (~90 files) and exceeds the bounded verification window on a cold tree — during KB-038 the sweep was killed mid-run, orphaning probe fixtures on disk — so per-task verification of a specific guard MUST use the targeted form. Forwarded paths are existence-validated by the runner before any child spawns: a nonexistent path fails fast with `[run-script-tests] forwarded path does not exist: <path>` and exit 1. The contract is guarded by `scripts/__tests__/run-script-tests.test.mjs`; its deliberate-failure probe fixture lives under `fixtures/` with a non-`.test.mjs` name, so the default sweep and directory discovery can never pick it up.
 
+`fn_run_verification` now detects the bare sweep as a marathon command and soft-caps it to the 120s bounded window with bounded-verification guidance (unless `allowFullSuite: true` is explicitly passed), while the forwarded targeted forms stay uncapped under every scope (KB-060).
+
 For a single Vitest file, use package-local `exec vitest`:
 
 ```bash
