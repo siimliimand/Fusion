@@ -560,6 +560,13 @@ describe("Full suite workflow (.github/workflows/full-suite.yml)", () => {
     expect(content).toContain("test-timings-shard-${{ matrix.shard }}");
   });
 
+  /*
+  FNXC:PostMergeFullSuiteEvidence 2026-12-08-07:08 (KB-042):
+  The normalize step carries the workflow's own least-privilege token so the collector can
+  attribute red lanes from the jobs API (filter=latest) without a token-gated log read. The
+  permission scope stays pinned at actions: read, contents: read — this env passthrough must
+  never come with a permissions broadening.
+  */
   it("retains fail-closed diagnostic evidence when a post-merge producer download or validation fails", () => {
     const steps = workflow.jobs?.["post-merge-evidence-gate"]?.steps ?? [];
     const shardDownload = steps.find((step: any) => step.name === "Download required shard timing artifacts");
@@ -570,6 +577,7 @@ describe("Full suite workflow (.github/workflows/full-suite.yml)", () => {
     expect(shardDownload?.["continue-on-error"]).toBe(true);
     expect(smokeDownload?.["continue-on-error"]).toBe(true);
     expect(steps[normalizeIndex]?.run).toBe("node scripts/post-merge-full-suite-evidence.mjs");
+    expect(steps[normalizeIndex]?.env?.GITHUB_TOKEN).toBe("${{ secrets.GITHUB_TOKEN }}");
     expect(steps[retainIndex]?.if).toBe("always()");
     expect(retainIndex).toBeGreaterThan(normalizeIndex);
     expect(steps[retainIndex]?.with?.path).toBe("post-merge-evidence/manifest.json");

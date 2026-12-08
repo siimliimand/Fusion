@@ -366,6 +366,16 @@ jobs:
   # FN-9469 requires task-completion evidence from the post-merge smoke producer itself. Validate
   # the retained report against this commit's manifest so a successful upload cannot hide a partial,
   # duplicate, failed, or over-budget scenario census.
+  #
+  # FNXC:PostMergeFullSuiteEvidence 2026-12-08-07:08 (KB-042):
+  # The normalize step passes the workflow's own least-privilege token so the collector can also
+  # fetch per-job identity from the actions API (GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs?filter=latest
+  # — covered by `actions: read`; permissions stay pinned below) and embed job/step identities plus a
+  # rendered step summary into the retained manifest, letting unauthenticated readers attribute red
+  # lanes without a token-gated log read. The fetch is fail-soft: a missing token, network error,
+  # timeout, HTTP error, or malformed payload records `jobs.included: false` with a fixed reason and
+  # never changes lane qualification, failure reasons, or the exit code. The token is used in-request
+  # only and is never logged or written into the manifest or the summary bytes.
   post-merge-evidence-gate:
     name: Post-merge Full Suite evidence gate
     needs: [test-shards, test-pipeline-smoke]
@@ -396,6 +406,7 @@ jobs:
         env:
           TEST_SHARDS_RESULT: ${{ needs.test-shards.result }}
           PIPELINE_SMOKE_RESULT: ${{ needs.test-pipeline-smoke.result }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/post-merge-full-suite-evidence.mjs
 
 
