@@ -22,45 +22,112 @@ about its output.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const SCRIPT = join(REPO_ROOT, "scripts/check-inert-sync-lane-conversions.mjs");
-const BASELINE = join(REPO_ROOT, "scripts/lib/inert-sync-lane-baseline.json");
 
-function runGate() {
-  return spawnSync(process.execPath, [SCRIPT], { cwd: REPO_ROOT, encoding: "utf8" });
-}
+/*
+FNXC:WorkflowResolvedColumns 2026-12-08-10:07:
+SCRATCH FIXTURES LIVE OR DIE BY THE GIT STATUS THEY LEAVE BEHIND. This suite used to stage its
+probes directly in the tracked packages/engine/src/ and swap the tracked baseline
+(scripts/lib/inert-sync-lane-baseline.json) with restore-in-finally cleanup, so a SIGKILLed
+verification run (the soft-cap watchdog kills long lanes mid-suite) left untracked probe files and a
+modified tracked baseline behind — residue that git status consumers (the code-review gate's
+uncommitted-source refusal, merger scope checks, content-hash caches) then read as dirt. That fired
+twice during KB-038.
 
-/** The gate's own view of the tree, so cases start from reality rather than the committed file. */
-function liveCounts() {
-  const backup = join(mkdtempSync(join(tmpdir(), "inert-gate-")), "baseline.json");
-  copyFileSync(BASELINE, backup);
+The fix is structural, not a cleanup patch: every case below runs a COPY of the gate script inside
+its own per-test scratch tree under REPO_ROOT/.fusion/tmp/ (gitignored via the existing .fusion/
+entry, and never scanned by the real gate, whose skip list only excludes node_modules/dist/.git/
+__tests__ from a `packages` scan). The copied script's repository-root calculation —
+resolve(dirname(import.meta.url), "..") — makes the copy scan the scratch tree instead of the real
+one (the same mechanism the old "fails closed" case already proved). Probes are written to
+<scratch>/packages/engine/src/, baselines to <scratch>/scripts/lib/, and the tracked baseline is
+never read, written, or backed up again, so a kill at any instant leaves nothing git can see.
+rmSync(force)-before-write was rejected: it narrows the window, but a kill between writeFileSync and
+its finally still leaves residue, while the gitignored location removes the failure mode by
+construction. Node's ESM resolver finds the gate's `typescript` import from scratch-tree depth by
+walking ancestor node_modules up to the repository root (validated end to end).
+
+The module-load sweep below removes legacy `__probe-inert-*.ts` / `.inert-sync-empty-*` leftovers
+from pre-fix killed runs on any checkout that next runs this suite — bounded non-recursive
+readdirSync passes over two known directories, never a directory walk.
+*/
+
+/** Gitignored in-repo scratch root every per-test tree lives under; sweep and staging both stay inside it. */
+const SCRATCH_ROOT = join(REPO_ROOT, ".fusion", "tmp");
+
+/* Sweep legacy residue from pre-fix killed runs. Idempotent, force-rm, and bounded to two known
+   directory listings; a failure here must never stop the suite, only warn. */
+function sweepLegacyResidue() {
+  const legacyTargets = [];
   try {
-    spawnSync(process.execPath, [SCRIPT, "--update-baseline"], { cwd: REPO_ROOT, encoding: "utf8" });
-    return JSON.parse(readFileSync(BASELINE, "utf8"));
-  } finally {
-    copyFileSync(backup, BASELINE);
+    const engineSrc = join(REPO_ROOT, "packages", "engine", "src");
+    for (const entry of readdirSync(engineSrc)) {
+      if (/^__probe-inert-.*\.ts$/.test(entry)) legacyTargets.push(join(engineSrc, entry));
+    }
+  } catch {
+    /* packages/engine/src unreadable or absent — nothing to sweep there. */
   }
+  try {
+    for (const entry of readdirSync(REPO_ROOT)) {
+      if (/^\.inert-sync-empty-/.test(entry)) legacyTargets.push(join(REPO_ROOT, entry));
+    }
+  } catch {
+    /* Repository root unreadable — nothing to sweep there. */
+  }
+  for (const target of legacyTargets) {
+    try {
+      rmSync(target, { recursive: true, force: true });
+    } catch (error) {
+      console.warn(`inert-sync-lane-tests: could not sweep legacy residue ${target}: ${error?.message ?? error}`);
+    }
+  }
+  return legacyTargets.length;
 }
+sweepLegacyResidue();
 
 /**
- * Swaps in a baseline derived from the LIVE counts, runs the gate, restores the real file.
- * Deriving from live counts is what keeps these cases independent of whatever the committed
- * baseline currently says.
+ * Per-test scratch tree hosting a COPY of the gate script, so the copy's own repository-root
+ * calculation scans the tree (and only the tree) this test staged — never the real packages/.
  */
-function withBaseline(mutate, fn) {
-  const backup = join(mkdtempSync(join(tmpdir(), "inert-gate-")), "baseline.json");
-  copyFileSync(BASELINE, backup);
-  try {
-    writeFileSync(BASELINE, JSON.stringify(mutate(liveCounts()), null, 2) + "\n");
-    return fn();
-  } finally {
-    copyFileSync(backup, BASELINE);
-  }
+function createGateScratchTree(label) {
+  mkdirSync(SCRATCH_ROOT, { recursive: true });
+  const root = mkdtempSync(join(SCRATCH_ROOT, `inert-gate-${label}-`));
+  mkdirSync(join(root, "scripts", "lib"), { recursive: true });
+  mkdirSync(join(root, "packages", "engine", "src"), { recursive: true });
+  const tree = {
+    root,
+    script: join(root, "scripts", "check-inert-sync-lane-conversions.mjs"),
+    baseline: join(root, "scripts", "lib", "inert-sync-lane-baseline.json"),
+    /** Same name and path the probe would have had in the real tree, so byFile keys are unchanged. */
+    probePath: (name) => join(root, "packages", "engine", "src", `__probe-inert-${name}.ts`),
+    runGate: (args = []) => spawnSync(process.execPath, [tree.script, ...args], { cwd: root, encoding: "utf8" }),
+    /** The gate's own view of this scratch tree, so cases start from reality rather than a constant. */
+    updateBaseline: () => {
+      const result = tree.runGate(["--update-baseline"]);
+      assert.equal(result.status, 0, `--update-baseline should succeed in the scratch tree:\n${result.stdout}${result.stderr}`);
+      return JSON.parse(readFileSync(tree.baseline, "utf8"));
+    },
+    writeBaseline: (baseline) => {
+      writeFileSync(tree.baseline, `${JSON.stringify(baseline, null, 2)}\n`);
+    },
+    dispose: () => rmSync(root, { recursive: true, force: true }),
+  };
+  copyFileSync(SCRIPT, tree.script);
+  tree.writeBaseline({ total: 0, byFile: {} });
+  return tree;
 }
+
+/** One counted guard for the baseline-behaviour cases, reusing the probe content shape. */
+const SYNTHETIC_SOURCE_LINES = [
+  `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
+  `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
+  `export function syntheticSource(store: unknown, id: string, column: string) { const lanes = localSync(store, id); return column === lanes.hold; }`,
+  "",
+];
 
 /*
 FNXC:WorkflowResolvedColumns 2026-07-31-23:50:
@@ -74,29 +141,37 @@ confusing way to learn the same thing. Every case below drives the gate against 
 constructs, so they pass or fail on the gate's behaviour alone.
 */
 test("a baseline that matches the tree exactly passes", () => {
-  const result = withBaseline((baseline) => baseline, runGate);
-  /* Constructed from the live counts rather than the committed file, so an unrelated unrecorded
-     change elsewhere in the repo cannot turn this red. */
-  assert.equal(result.status, 0, `gate should pass on a matching baseline:\n${result.stdout}${result.stderr}`);
+  const tree = createGateScratchTree("matches");
+  try {
+    writeFileSync(join(tree.root, "packages/engine/src/synthetic-source.ts"), SYNTHETIC_SOURCE_LINES.join("\n"));
+    const counts = tree.updateBaseline();
+    tree.writeBaseline(counts);
+    const result = tree.runGate();
+    /* Constructed from the live counts of the scanned tree rather than a constant, so an unrelated
+       unrecorded change elsewhere in the repo cannot turn this red. */
+    assert.equal(result.status, 0, `gate should pass on a matching baseline:\n${result.stdout}${result.stderr}`);
+  } finally { tree.dispose(); }
 });
 
 test("an unrecorded DROP fails, so the allowance cannot stay stale-high", () => {
-  const result = withBaseline(
-    (baseline) => ({
-      ...baseline,
-      total: baseline.total + 2,
-      byFile: Object.fromEntries(Object.entries(baseline.byFile).map(([f, n]) => [f, n + 2])),
-    }),
-    runGate,
-  );
-
-  assert.equal(result.status, 1, "a baseline higher than the real count must fail, not warn");
-  /* The message has to name the fix, or the failure is just noise to whoever hits it. */
-  assert.match(`${result.stdout}${result.stderr}`, /--update-baseline/);
+  const tree = createGateScratchTree("drop");
+  try {
+    writeFileSync(join(tree.root, "packages/engine/src/synthetic-source.ts"), SYNTHETIC_SOURCE_LINES.join("\n"));
+    const counts = tree.updateBaseline();
+    tree.writeBaseline({
+      total: counts.total + 2,
+      byFile: Object.fromEntries(Object.entries(counts.byFile).map(([f, n]) => [f, n + 2])),
+    });
+    const result = tree.runGate();
+    assert.equal(result.status, 1, "a baseline higher than the real count must fail, not warn");
+    /* The message has to name the fix, or the failure is just noise to whoever hits it. */
+    assert.match(`${result.stdout}${result.stderr}`, /--update-baseline/);
+  } finally { tree.dispose(); }
 });
 
 test("a RISE still fails, and names the staged file", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-rise.ts");
+  const tree = createGateScratchTree("rise");
+  const probe = tree.probePath("rise");
   writeFileSync(probe, [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
@@ -104,10 +179,10 @@ test("a RISE still fails, and names the staged file", () => {
     "",
   ].join("\n"));
   try {
-    const result = withBaseline((baseline) => ({ ...baseline, total: 0, byFile: {} }), runGate);
+    const result = tree.runGate();
     assert.equal(result.status, 1, "more inert conversions than the baseline must fail");
     assert.match(`${result.stdout}${result.stderr}`, /__probe-inert-rise\.ts/);
-  } finally { rmSync(probe, { force: true }); }
+  } finally { tree.dispose(); }
 });
 
 /*
@@ -116,15 +191,15 @@ stopped scanning any source at all and simply compared a number to itself. This 
 still finds the guards it is supposed to be counting.
 */
 test("the gate scans a staged source even with a zero baseline", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-scan.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("scan");
+  writeFileSync(tree.probePath("scan"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, column: string) { return column === localSync(store, id).hold; }`,
     "",
   ].join("\n"));
-  try { assert.equal(liveCounts().byFile["packages/engine/src/__probe-inert-scan.ts"], 1); }
-  finally { rmSync(probe, { force: true }); }
+  try { assert.equal(tree.updateBaseline().byFile["packages/engine/src/__probe-inert-scan.ts"], 1); }
+  finally { tree.dispose(); }
 });
 
 /*
@@ -151,8 +226,8 @@ The two-hop form this case originally listed as an open gap — sync local -> ob
 comparison — is covered by the chained case below; the gap was closed in the same branch.
 */
 test("counts a sync lane reached through a CONDITIONAL initializer, not just a direct call", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-conditional.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("conditional");
+  writeFileSync(tree.probePath("conditional"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, column: string, payload: { hold?: string } | undefined): boolean {`,
@@ -162,14 +237,14 @@ test("counts a sync lane reached through a CONDITIONAL initializer, not just a d
     "",
   ].join("\n"));
   try {
-    const counts = liveCounts();
+    const counts = tree.updateBaseline();
     assert.equal(
       counts.byFile["packages/engine/src/__probe-inert-conditional.ts"],
       1,
       "the conditional-initializer shape must be counted; before this fix the scan reported nothing for it",
     );
   } finally {
-    rmSync(probe, { force: true });
+    tree.dispose();
   }
 });
 
@@ -193,8 +268,8 @@ would catch only the first link. That is the same one-pass mistake this file's e
 made twice already in this scanner.
 */
 test("counts a sync lane laundered through an object literal, including a chain", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-twohop.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("twohop");
+  writeFileSync(tree.probePath("twohop"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, from: string, payload: { hold?: string } | undefined): boolean {`,
@@ -206,14 +281,14 @@ test("counts a sync lane laundered through an object literal, including a chain"
     "",
   ].join("\n"));
   try {
-    const counts = liveCounts();
+    const counts = tree.updateBaseline();
     assert.equal(
       counts.byFile["packages/engine/src/__probe-inert-twohop.ts"],
       1,
       "a sync lane rebuilt into an object (and relayed again) must still be counted",
     );
   } finally {
-    rmSync(probe, { force: true });
+    tree.dispose();
   }
 });
 
@@ -227,8 +302,8 @@ related reason that `\b` does not assert an identifier boundary next to `_`.
 `$` is a legal and common identifier character, so this is a shape the codebase can produce today.
 */
 test("matches a laundered sync local whose name contains regex metacharacters", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-dollar.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("dollar");
+  writeFileSync(tree.probePath("dollar"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, from: string, payload: { hold?: string } | undefined): boolean {`,
@@ -239,14 +314,14 @@ test("matches a laundered sync local whose name contains regex metacharacters", 
     "",
   ].join("\n"));
   try {
-    const counts = liveCounts();
+    const counts = tree.updateBaseline();
     assert.equal(
       counts.byFile["packages/engine/src/__probe-inert-dollar.ts"],
       1,
       "a sync local named `$sync` must still be followed into the object it is laundered through",
     );
   } finally {
-    rmSync(probe, { force: true });
+    tree.dispose();
   }
 });
 
@@ -263,8 +338,8 @@ absorbs real inert conversions later — and it trains readers to skip the repor
 program's learnings record as exactly how the next genuine finding gets missed.
 */
 test("does NOT count a sibling literal in an object that also carries a sync lane", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-mixed.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("mixed");
+  writeFileSync(tree.probePath("mixed"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, from: string, payload: { hold?: string } | undefined): boolean {`,
@@ -277,15 +352,15 @@ test("does NOT count a sibling literal in an object that also carries a sync lan
   try {
     /* `lanes.hold` IS sync-derived, but nothing reads it here; the only guard reads `lanes.review`,
        which is a literal. So the file must contribute nothing. */
-    assert.equal(liveCounts().byFile["packages/engine/src/__probe-inert-mixed.ts"] ?? 0, 0);
+    assert.equal(tree.updateBaseline().byFile["packages/engine/src/__probe-inert-mixed.ts"] ?? 0, 0);
   } finally {
-    rmSync(probe, { force: true });
+    tree.dispose();
   }
 });
 
 test("does NOT count an object whose KEY merely shares a sync local's name", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-keyname.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("keyname");
+  writeFileSync(tree.probePath("keyname"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, from: string, payload: { hold?: string } | undefined): boolean {`,
@@ -297,22 +372,22 @@ test("does NOT count an object whose KEY merely shares a sync local's name", () 
     "",
   ].join("\n"));
   try {
-    assert.equal(liveCounts().byFile["packages/engine/src/__probe-inert-keyname.ts"] ?? 0, 0);
+    assert.equal(tree.updateBaseline().byFile["packages/engine/src/__probe-inert-keyname.ts"] ?? 0, 0);
   } finally {
-    rmSync(probe, { force: true });
+    tree.dispose();
   }
 });
 
 test("counts a tainted role inside an array/filter membership receiver once", () => {
-  const probe = join(REPO_ROOT, "packages/engine/src/__probe-inert-membership.ts");
-  writeFileSync(probe, [
+  const tree = createGateScratchTree("membership");
+  writeFileSync(tree.probePath("membership"), [
     `import { resolveTaskWorkflowIrSync } from "@fusion/core";`,
     `function localSync(store: unknown, id: string) { return resolveTaskWorkflowIrSync(store as never, id); }`,
     `export function probe(store: unknown, id: string, column: string) { const lanes = localSync(store, id); return ![lanes.wip, lanes.review].filter(Boolean).includes(column); }`,
     "",
   ].join("\n"));
-  try { assert.equal(liveCounts().byFile["packages/engine/src/__probe-inert-membership.ts"], 1); }
-  finally { rmSync(probe, { force: true }); }
+  try { assert.equal(tree.updateBaseline().byFile["packages/engine/src/__probe-inert-membership.ts"], 1); }
+  finally { tree.dispose(); }
 });
 
 /*
@@ -322,17 +397,12 @@ from an empty in-repository tree so its own repository-root calculation sees no 
 still resolve TypeScript through this workspace's node_modules.
 */
 test("fails closed when the scanned tree has no sync-lane source", () => {
-  const root = mkdtempSync(join(REPO_ROOT, ".inert-sync-empty-"));
-  const script = join(root, "scripts/check-inert-sync-lane-conversions.mjs");
+  const tree = createGateScratchTree("fails-closed");
   try {
-    mkdirSync(join(root, "scripts/lib"), { recursive: true });
-    mkdirSync(join(root, "packages"), { recursive: true });
-    copyFileSync(SCRIPT, script);
-    writeFileSync(join(root, "scripts/lib/inert-sync-lane-baseline.json"), "{\n  \"total\": 0,\n  \"byFile\": {}\n}\n");
-    const result = spawnSync(process.execPath, [script], { cwd: root, encoding: "utf8" });
+    const result = tree.runGate();
     assert.equal(result.status, 1);
     assert.match(`${result.stdout}${result.stderr}`, /no resolveTaskWorkflowIrSync source found under/);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    tree.dispose();
   }
 });

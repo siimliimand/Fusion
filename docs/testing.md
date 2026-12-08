@@ -187,6 +187,25 @@ Dashboard app tests that inspect CSS or TypeScript source must use `packages/das
 
 Mocks that simulate `updateTask` or `moveTask` server responses must return a task with a strictly newer `updatedAt`. In `TaskDetailModal` suites, use `makeUpdatedTask(current, patch)` rather than rebuilding a response with `makeTask({ ...current, ...patch })`. `mergeTaskSnapshot` intentionally permits equal-clock sparse payloads to fill only absent fields; a frozen response can therefore retain populated detail metadata and falsely make a control appear not to repaint.
 
+## Guard-test scratch fixtures
+
+<!-- FNXC:TestInfrastructure 2026-12-08-11:38: KB-057. Guard suites that wrote scratch probes into tracked source dirs and restored them only in finally blocks left untracked residue whenever the verification runner was SIGKILLed mid-suite (the soft-cap watchdog), and that residue then tripped the code-review gate's uncommitted-source refusal — fired twice during KB-038. The fix is location, not cleanup: a kill between write and finally still leaks, so the gitignored scratch root makes the residue invisible to git by construction. -->
+Guard tests must never write scratch fixtures into git-status-visible tracked paths, and must never
+swap tracked files with restore-in-finally cleanup. A runner killed mid-suite (verification soft-cap
+SIGKILL) never runs its finally blocks, and the leftover files then read as uncommitted source to
+every git-status consumer — the code-review gate's uncommitted-source refusal, merger scope checks,
+content-hash caches. Stage scratch fixtures under the gitignored in-repo scratch root `.fusion/tmp/`
+instead: when the code under test derives its own repository root from its script location (the
+gate-script pattern), copy the script into the per-test scratch tree so the copy scans the tree and
+only the tree; when no in-repo resolution is needed, an OS tmpdir mkdtemp root is fine. Suites that
+predate the rule may sweep their known legacy residue names at module load with bounded non-recursive
+directory listings. The enforcing test is
+`scripts/__tests__/check-inert-probe-residue.test.mjs`: it spawns the inert-sync-lane guard suite,
+SIGKILLs it on any git-visible residue sighting (or lets it finish), and asserts zero tracked-path
+residue — it also pins that `.fusion/tmp/` stays gitignored, so un-ignoring `.fusion/` fails loudly
+instead of silently re-arming the incident class. Do not add `.gitignore` entries for residue names;
+masking residue is not hardening.
+
 ## Fresh-worktree dist bootstrap
 
 `pnpm test` auto-runs `scripts/ensure-test-artifacts.mjs` to rebuild missing/stale dist artifacts. Dashboard and `dependency-graph` package lanes auto-bootstrap too. If you hit opaque `Failed to resolve import "./cli-spawn.js"` (or similar), treat it as bootstrap regression against FN-4605 — don't work around with a manual `pnpm build`.
