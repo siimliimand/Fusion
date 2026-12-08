@@ -84,6 +84,15 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS = [
   "task:reconcile-wedged-active-merge",
   "task:reconcile-stranded-completed-no-action",
   "task:reconcile-legacy-adoption",
+  /*
+  FNXC:RunAuditCatalogue 2026-12-08-06:45 (KB-064):
+  The in-review stall capacity suppression event landed documented (docs/run-audit.md, "Self-healing
+  reconciliation events" table) and union-declared in KB-016 (cf1bb55a7), its doc wording refined by
+  KB-046 (7918c2016), but the catalogue entry was omitted — the lock-step parity guard caught the
+  one-sided drift (doc-only: task:in-review-stall-capacity-suppressed). docs/run-audit.md carries the
+  full per-event reference; the lock-step parity test keeps the two truthful together.
+  */
+  "task:in-review-stall-capacity-suppressed",
 
   /* ── 3. Durable-agent error-state ──────────────────────────────────────── */
   "agent:auto-recover-error-state",
@@ -94,7 +103,7 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS = [
 ] as const;
 
 /**
- * The 31-event literal union of the curated catalogue. `as const` preserves the literal element
+ * The literal union of the curated catalogue. `as const` preserves the literal element
  * tuples so the notes map can be keyed by exactly the catalogued events (rather than widening to the
  * full `DatabaseMutationType` union). The exported array below is still typed as
  * `Readonly<DatabaseMutationType[]>`, so member-validity remains compile-time-enforced: assigning
@@ -185,6 +194,8 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENT_NOTES: Readonly<Record<DeliveryPi
     "A stranded-completed promoter withholds promotion of an all-steps-done/skipped task with a failure park provenance (no-action).",
   "task:reconcile-legacy-adoption":
     "Self-healing startup adopts a pre-cutover legacy task row through the KTD-8 adoption table.",
+  "task:in-review-stall-capacity-suppressed":
+    "The in-review stall sweep suppresses a capacity-suppressible stall signal on a saturated board instead of counting it toward disposal (ids/counts-only metadata, FN-9175 bounded seam).",
 
   /* ── 3. Durable-agent error-state ──────────────────────────────────────── */
   "agent:auto-recover-error-state":
