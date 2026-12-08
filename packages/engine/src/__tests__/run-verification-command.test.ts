@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { tmpdir } from "node:os";
 import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,6 +16,7 @@ import {
   __testOnlyReapVerificationProcessGroup,
   type RunVerificationOptions,
 } from "../execution/run-verification-tool.js";
+import { withTestFileStagger } from "../concurrency/verification-file-stagger.js";
 
 // Some tests use platform-appropriate shell syntax. On Windows, sh-style
 // quoting and pipes through `printf` are different — these tests are skipped
@@ -47,6 +48,32 @@ function isProcessAlive(pid: number): boolean {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/*
+FNXC:VerificationFileStagger 2026-11-12-22:13:
+Wiring-mock for the stagger insertion: withTestFileStagger becomes a spy that keeps
+extractStaggerTestFileKeys real (classification stays live). The runner always passes every
+command through the stagger seam; the LOCK path is only entered when classification finds
+test-file keys, and staggerLockPathCalls counts exactly that, so a zero-key command is
+observable as seam-called-but-lock-path-never-entered. The wiring tests below execute cheap
+shell shapes (`false && vitest run ...` short-circuits before any vitest spawn) — no slow
+real vitest invocations are introduced for wiring assertions.
+*/
+let staggerLockPathCalls = 0;
+vi.mock("../concurrency/verification-file-stagger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../concurrency/verification-file-stagger.js")>();
+  return {
+    ...actual,
+    withTestFileStagger: vi.fn(
+      (params: { command: string; cwd?: string; signal?: AbortSignal; taskId?: string; run: () => Promise<unknown> }) => {
+        const keys = actual.extractStaggerTestFileKeys(params.command, params.cwd);
+        if (keys.length === 0) return params.run();
+        staggerLockPathCalls++;
+        return actual.withTestFileStagger(params);
+      },
+    ),
+  };
+});
 
 /**
  * Tests for runVerificationCommand - the core verification execution logic.
@@ -893,6 +920,64 @@ describe("runVerificationCommand", { timeout: 30000 }, () => {
 
       expect(result.success).toBe(true);
       expect(result.stdout.trim()).toBe("present");
+    });
+  });
+
+  describe("per-test-file verification stagger wiring", () => {
+    beforeEach(() => {
+      vi.mocked(withTestFileStagger).mockClear();
+      staggerLockPathCalls = 0;
+    });
+
+    it("wraps a vitest-shaped command with the expected command, cwd, and taskId", async () => {
+      const command = "false && vitest run src/wired.test.ts";
+      const result = await runVerificationCommand({
+        command,
+        cwd: tempDir,
+        timeoutMs: 30000,
+        expectFailure: true,
+        onHeartbeat: vi.fn(),
+        taskId: "KB-052",
+      });
+
+      // `false &&` short-circuits before any vitest spawn; expectFailure accepts exit 1.
+      expect(result.exitCode).toBe(1);
+      expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledWith(
+        expect.objectContaining({ command, cwd: tempDir, taskId: "KB-052" }),
+      );
+      expect(staggerLockPathCalls).toBe(1);
+    });
+
+    it("still staggers when bypassVerificationSlot skips the process-wide slot", async () => {
+      await runVerificationCommand({
+        command: "false && vitest run src/bypass.test.ts",
+        cwd: tempDir,
+        timeoutMs: 30000,
+        expectFailure: true,
+        bypassVerificationSlot: true,
+        onHeartbeat: vi.fn(),
+        taskId: "KB-052",
+      });
+
+      expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledTimes(1);
+      expect(staggerLockPathCalls).toBe(1);
+    });
+
+    it("skips the stagger lock for a command naming no test file", async () => {
+      const result = await runVerificationCommand({
+        command: "echo no-vitest-here",
+        cwd: tempDir,
+        timeoutMs: 30000,
+        onHeartbeat: vi.fn(),
+        taskId: "KB-052",
+      });
+
+      expect(result.success).toBe(true);
+      // The runner passes every command through the stagger seam; zero-key commands
+      // take the pass-through without ever entering the lock path.
+      expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledTimes(1);
+      expect(staggerLockPathCalls).toBe(0);
     });
   });
 });

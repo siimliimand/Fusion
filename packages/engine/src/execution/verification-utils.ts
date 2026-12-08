@@ -6,6 +6,7 @@ import type { TaskStore, AgentRole } from "@fusion/core";
 import { resolveSandboxBackend } from "../sandbox/index.js";
 import type { SandboxBackend, SandboxRunStreamingOptions, SandboxStreamingResult } from "../sandbox/types.js";
 import { withVerificationSlot } from "../concurrency/verification-concurrency.js";
+import { withTestFileStagger } from "../concurrency/verification-file-stagger.js";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -386,7 +387,7 @@ export async function runVerificationCommand(
   */
   return withVerificationSlot(
     () =>
-      runVerificationCommandUnlocked(
+      runVerificationCommandWithFileStagger(
         store,
         rootDir,
         taskId,
@@ -401,6 +402,60 @@ export async function runVerificationCommand(
       ),
     signal,
   );
+}
+
+/*
+FNXC:VerificationFileStagger 2026-11-12-22:13:
+Mirror of run-verification-tool.ts: the per-test-file stagger wraps runVerificationCommandUnlocked
+so it sits INSIDE the global verification slot (slot first, file keys second) so merger /
+executor deterministic / mission verification of the same test file serializes per key across
+concurrently executing sibling tasks even when an operator raises the slot cap above 1. The
+wait is fail-open (bounded by DEFAULT_TEST_FILE_STAGGER_WAIT_CAP_MS), so a slow sibling can
+delay but never fail this command; zero-key commands take the pass-through fast path. rootDir
+is the normalization base so keys match the repo-relative space the session bash wrapper keys
+on. The stagger wrapper is a separate level rather than an inline body wrap so the
+durable-write call sites inside the unlocked body keep their FN-8923 inventory
+enclosing-symbol identity (merge-orphan-durable-write-inventory carries human verdicts by
+call-site id; a rename would deliberately reset them to pending:classify).
+*/
+async function runVerificationCommandWithFileStagger(
+  store: TaskStore,
+  rootDir: string,
+  taskId: string,
+  command: string,
+  type: "test" | "build",
+  signal: AbortSignal | undefined,
+  log?: {
+    log: (message: string, ...args: unknown[]) => void;
+    debug?: (message: string, ...args: unknown[]) => void;
+    error: (message: string, ...args: unknown[]) => void;
+    warn: (message: string, ...args: unknown[]) => void;
+  },
+  agentLabel?: string,
+  extraEnv?: NodeJS.ProcessEnv,
+  timeoutMsOverride?: number,
+  backend?: SandboxBackend,
+): Promise<VerificationCommandResult> {
+  return withTestFileStagger({
+    command,
+    cwd: rootDir,
+    signal,
+    taskId,
+    run: () =>
+      runVerificationCommandUnlocked(
+        store,
+        rootDir,
+        taskId,
+        command,
+        type,
+        signal,
+        log,
+        agentLabel,
+        extraEnv,
+        timeoutMsOverride,
+        backend,
+      ),
+  });
 }
 
 async function runVerificationCommandUnlocked(

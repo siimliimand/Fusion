@@ -9,7 +9,9 @@ import { describe, expect, it } from "vitest";
  * Protected registry for user-configured commands:
  * - packages/engine/src/execution/verification-utils.ts :: execWithProcessGroup — delegates command execution through the sandbox backend streaming API; caller-owned options must carry bounds.
  * - packages/engine/src/execution/verification-utils.ts :: runVerificationCommand — runs configured test/build commands through execWithProcessGroup with timeout and VERIFICATION_COMMAND_MAX_BUFFER.
+ * - packages/engine/src/execution/verification-utils.ts :: runVerificationCommandWithFileStagger — KB-052 per-test-file stagger level delegating to runVerificationCommandUnlocked.
  * - packages/engine/src/execution/run-verification-tool.ts :: runVerificationCommand — backs fn_run_verification with superviseSpawn and maxLifetimeMs.
+ * - packages/engine/src/execution/run-verification-tool.ts :: runVerificationCommandWithFileStagger — KB-052 per-test-file stagger level delegating to runVerificationCommandUnlocked.
  * - packages/engine/src/executor/configured-command.ts :: runConfiguredCommand — runs settings.scripts, settings.setupScript, settings.worktreeInitCommand, and workflow script commands through backend.run with timeoutMs and maxBuffer.
  * - packages/engine/src/merger.ts :: runConfiguredMergeWorktreeCommand — runs configured merge-worktree commands through backend.run with timeoutMs and maxBuffer.
  * - FNXC:EngineTests 2026-06-27-10:05: U7c removed the legacy merger-side executePostMergeScriptStep path; the static guard must track only live user-configured command surfaces so registry drift fails for real protected functions, not deleted ones.
@@ -57,13 +59,30 @@ const protectedCommandPaths: GuardEntry[] = [
       { label: "verification maxBuffer", pattern: /maxBuffer\s*:\s*VERIFICATION_COMMAND_MAX_BUFFER/ },
     ],
   },
+  /*
+  FNXC:VerificationFileStagger 2026-11-12-23:08:
+  KB-052 inserted runVerificationCommandWithFileStagger as a separate level between the
+  verification slot and runVerificationCommandUnlocked (the unlocked body keeps its
+  FN-8923 inventory enclosing-symbol identity). The slot wrapper now guards the
+  stagger-wrapped runner, and the new level guards its delegation to the unlocked body,
+  so the full chain stays asserted: slot -> stagger -> unlocked spawn.
+  */
+  {
+    file: "src/execution/verification-utils.ts",
+    name: "runVerificationCommandWithFileStagger",
+    signature: "async function runVerificationCommandWithFileStagger(",
+    requiredSafeguards: [
+      { label: "per-test-file stagger wrapper", pattern: /withTestFileStagger\(/ },
+      { label: "unlocked runner", pattern: /runVerificationCommandUnlocked\(/ },
+    ],
+  },
   {
     file: "src/execution/verification-utils.ts",
     name: "runVerificationCommand",
     signature: "export async function runVerificationCommand(",
     requiredSafeguards: [
       { label: "verification slot wrapper", pattern: /withVerificationSlot\(/ },
-      { label: "unlocked runner", pattern: /runVerificationCommandUnlocked\(/ },
+      { label: "stagger-wrapped runner", pattern: /runVerificationCommandWithFileStagger\(/ },
     ],
   },
   {
@@ -78,11 +97,20 @@ const protectedCommandPaths: GuardEntry[] = [
   },
   {
     file: "src/execution/run-verification-tool.ts",
+    name: "runVerificationCommandWithFileStagger",
+    signature: "async function runVerificationCommandWithFileStagger(",
+    requiredSafeguards: [
+      { label: "per-test-file stagger wrapper", pattern: /withTestFileStagger\(/ },
+      { label: "unlocked runner", pattern: /runVerificationCommandUnlocked\(/ },
+    ],
+  },
+  {
+    file: "src/execution/run-verification-tool.ts",
     name: "runVerificationCommand",
     signature: "export async function runVerificationCommand(",
     requiredSafeguards: [
       { label: "verification slot wrapper", pattern: /withVerificationSlot\(/ },
-      { label: "unlocked runner", pattern: /runVerificationCommandUnlocked\(/ },
+      { label: "stagger-wrapped runner", pattern: /runVerificationCommandWithFileStagger\(/ },
     ],
   },
   {

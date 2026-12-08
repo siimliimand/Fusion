@@ -92,6 +92,7 @@ import { connectMcpSessionTools, type McpClientFactory, type McpSessionToolset }
 export { isModelAuthTierIncompatibilityError } from "./errors/transient-error-detector.js";
 import { THINKING_LEVEL_LADDER, degradeThinkingLevel, isReasoningEffortRejectionError } from "./errors/thinking-effort-rejection.js";
 import { buildBashContainmentDenialMessage, evaluateBashContainment } from "./bash-containment.js";
+import { wrapToolsWithVerificationStagger } from "./concurrency/verification-file-stagger.js";
 import type { SessionBoundaryDescriptor } from "./agents/agent-runtime.js";
 import { resolveSandboxBackend, type SandboxBackend, type SandboxPolicy } from "./sandbox/index.js";
 
@@ -2953,7 +2954,26 @@ export async function createPiAgentSessionRaw(options: AgentOptions): Promise<Ag
     // FNXC:BashContainment 2026-07-26-13:20: innermost wrapper — sees the final
     // (post-rtk-rewrite) command; applies to every engine session unconditionally.
     const toolsWithContainment = wrapToolsWithBashContainment(toolChainStart);
-    const toolsWithRtkRewrite = wrapToolsWithRtkRewrite(toolsWithContainment);
+    /*
+    FNXC:VerificationFileStagger 2026-11-12-22:13:
+    KB-052 per-test-file verification stagger, composed between the containment floor and the
+    rtk rewrite so it classifies the FINAL post-rewrite command string — the rewrite forwards its
+    rewritten command to inner layers, exactly the containment contract above. Same-file full-file
+    vitest runs from concurrently executing sibling tasks on one host serialize (FIFO, fail-open
+    after DEFAULT_TEST_FILE_STAGGER_WAIT_CAP_MS, abort-aware); commands naming no test file, watch
+    mode, and non-vitest runners take the zero-lock pass-through. Waits log [verification-stagger]
+    lines to the pi session log with task attribution. Cooperative scheduling, not security —
+    see verification-file-stagger.ts for the honest string-inspection limits.
+    */
+    const toolsWithVerificationStagger = wrapToolsWithVerificationStagger(toolsWithContainment, {
+      taskId: options.taskId,
+      worktreePath: boundaryContext.worktreePath ?? undefined,
+      log: {
+        info: (message: string) => piLog.log(message),
+        warn: (message: string) => piLog.warn(message),
+      },
+    });
+    const toolsWithRtkRewrite = wrapToolsWithRtkRewrite(toolsWithVerificationStagger);
     /*
      * FNXC:AgentGating 2026-07-12-17:22:
      * MAIN-008 requires one approval authority per tool call. Executor sessions

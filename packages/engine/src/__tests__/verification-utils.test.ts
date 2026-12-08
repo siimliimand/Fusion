@@ -2,15 +2,56 @@ import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   classifyVerificationScope,
   defaultVerificationTimeoutMs,
   detectMissingWorkspaceEntry,
   execWithProcessGroup,
+  runVerificationCommand,
   VERIFICATION_TIMEOUT_PACKAGE_MS,
   VERIFICATION_TIMEOUT_WORKSPACE_MS,
 } from "../execution/verification-utils.js";
+import { __resetSandboxBackendForTests, __setSandboxBackendForTests, type SandboxBackend } from "../sandbox/index.js";
+import { withTestFileStagger } from "../concurrency/verification-file-stagger.js";
+
+function makeStub(overrides: Partial<SandboxBackend> = {}): SandboxBackend {
+  return {
+    capabilities: () => ({ id: "native", supportsNetworkPolicy: false, supportsFilesystemPolicy: false, supportsStreaming: true, platform: "any" }),
+    prepare: async () => {},
+    run: vi.fn(),
+    runStreaming: vi.fn(),
+    dispose: async () => {},
+    ...overrides,
+  };
+}
+
+/*
+FNXC:VerificationFileStagger 2026-11-12-22:13:
+Wiring-mock for the stagger insertion in the shared runner (mirrors
+run-verification-command.test.ts): withTestFileStagger becomes a spy that keeps
+extractStaggerTestFileKeys real. The runner passes every command through the stagger seam;
+the LOCK path is only entered when classification finds test-file keys, and
+staggerLockPathCalls counts exactly that, so a zero-key command is observable as
+seam-called-but-lock-path-never-entered. A stub sandbox backend pins the run result
+deterministically (no dependence on the host's resolved backend), and the wiring command
+uses the cheap `false && vitest run ...` short-circuit shape — no slow real vitest spawn.
+*/
+let staggerLockPathCalls = 0;
+vi.mock("../concurrency/verification-file-stagger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../concurrency/verification-file-stagger.js")>();
+  return {
+    ...actual,
+    withTestFileStagger: vi.fn(
+      (params: { command: string; cwd?: string; signal?: AbortSignal; taskId?: string; run: () => Promise<unknown> }) => {
+        const keys = actual.extractStaggerTestFileKeys(params.command, params.cwd);
+        if (keys.length === 0) return params.run();
+        staggerLockPathCalls++;
+        return actual.withTestFileStagger(params);
+      },
+    ),
+  };
+});
 
 const onPosix = process.platform !== "win32";
 const itPosix = onPosix ? it : it.skip;
@@ -133,5 +174,62 @@ describe("detectMissingWorkspaceEntry", () => {
     expect(
       detectMissingWorkspaceEntry("no error in stderr", 'Failed to resolve entry for package "@fusion/core" in stdout'),
     ).toEqual({ packageName: "@fusion/core" });
+  });
+});
+
+describe("runVerificationCommand per-test-file stagger wiring", () => {
+  const store = {
+    logEntry: vi.fn().mockResolvedValue(undefined),
+    appendAgentLog: vi.fn().mockResolvedValue(undefined),
+  } as any;
+
+  beforeEach(() => {
+    vi.mocked(withTestFileStagger).mockClear();
+    staggerLockPathCalls = 0;
+  });
+
+  afterEach(() => {
+    __resetSandboxBackendForTests();
+    vi.restoreAllMocks();
+  });
+
+  it("wraps a vitest-shaped test command with the expected command, cwd, and taskId", async () => {
+    const command = "false && vitest run src/wired.test.ts";
+    const runStreaming = vi.fn().mockResolvedValue({
+      outcome: "non-zero-exit",
+      stdout: "",
+      stderr: "boom",
+      exitCode: 1,
+      signal: null,
+    });
+    __setSandboxBackendForTests(makeStub({ runStreaming }));
+
+    const result = await runVerificationCommand(store, "/tmp/project", "FN-TEST", command, "test", undefined);
+
+    // The stub pins the non-zero outcome; the stagger seam still wrapped the command.
+    expect(result.exitCode).toBe(1);
+    expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledWith(
+      expect.objectContaining({ command, cwd: "/tmp/project", taskId: "FN-TEST" }),
+    );
+    expect(staggerLockPathCalls).toBe(1);
+  });
+
+  it("skips the stagger lock for a command naming no test file", async () => {
+    const runStreaming = vi.fn().mockResolvedValue({
+      outcome: "success",
+      stdout: "no-vitest-here",
+      stderr: "",
+      bufferOverflow: false,
+    });
+    __setSandboxBackendForTests(makeStub({ runStreaming }));
+
+    const result = await runVerificationCommand(store, "/tmp/project", "FN-TEST", "echo no-vitest-here", "test", undefined);
+
+    expect(result.exitCode).toBe(0);
+    // The runner passes every command through the stagger seam; zero-key commands
+    // take the pass-through without ever entering the lock path.
+    expect(vi.mocked(withTestFileStagger)).toHaveBeenCalledTimes(1);
+    expect(staggerLockPathCalls).toBe(0);
   });
 });

@@ -26,6 +26,7 @@ import type { SandboxBackend, SandboxPolicy, SandboxStreamingResult } from "../s
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { executorLog } from "../logger.js";
 import { withVerificationSlot } from "../concurrency/verification-concurrency.js";
+import { withTestFileStagger } from "../concurrency/verification-file-stagger.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -634,6 +635,12 @@ export interface RunVerificationOptions {
   bypassVerificationSlot?: boolean;
   /** Optional abort signal — cancels while queued for a verification slot and during the command. */
   signal?: AbortSignal;
+  /**
+   * FNXC:VerificationFileStagger 2026-11-12-22:13:
+   * Task attribution for the per-test-file verification stagger wait log. Optional;
+   * legacy callers without a task id still stagger, logged as task=unknown.
+   */
+  taskId?: string;
   /** Explicit task-lane backend; native preserves the supervisor path. */
   sandboxBackend?: SandboxBackend;
   sandboxPolicy?: SandboxPolicy;
@@ -657,9 +664,34 @@ export async function runVerificationCommand(
   opts: RunVerificationOptions,
 ): Promise<VerificationResult> {
   if (opts.bypassVerificationSlot) {
-    return runVerificationCommandUnlocked(opts);
+    return runVerificationCommandWithFileStagger(opts);
   }
-  return withVerificationSlot(() => runVerificationCommandUnlocked(opts), opts.signal);
+  return withVerificationSlot(() => runVerificationCommandWithFileStagger(opts), opts.signal);
+}
+
+/*
+FNXC:VerificationFileStagger 2026-11-12-22:13:
+The per-test-file stagger wraps runVerificationCommandUnlocked so it sits INSIDE the global
+verification slot (slot first, file keys second): same-file full-file vitest runs serialize
+per key even when an operator raises the slot cap above 1, and a bypassVerificationSlot
+caller (tests only) still staggers — the flag bypasses only the slot, never the file keys.
+The wait is fail-open (bounded by DEFAULT_TEST_FILE_STAGGER_WAIT_CAP_MS), so a slow sibling
+can delay but never fail this command; zero-key commands (no named test files) take the
+pass-through fast path. The stagger wrapper is a separate level rather than an inline body
+wrap so the durable-write call sites inside the unlocked body keep their FN-8923 inventory
+enclosing-symbol identity (merge-orphan-durable-write-inventory carries human verdicts by
+call-site id; a rename would deliberately reset them to pending:classify).
+*/
+async function runVerificationCommandWithFileStagger(
+  opts: RunVerificationOptions,
+): Promise<VerificationResult> {
+  return withTestFileStagger({
+    command: opts.command,
+    cwd: opts.cwd,
+    signal: opts.signal,
+    taskId: opts.taskId,
+    run: () => runVerificationCommandUnlocked(opts),
+  });
 }
 
 async function runVerificationCommandUnlocked(
@@ -1075,12 +1107,15 @@ export function createRunVerificationTool(
       onVerificationStart?.(timeoutMs);
       const result = await (async () => {
         try {
+          // FNXC:VerificationFileStagger 2026-11-12-22:13: forward the in-scope task id
+          // so stagger waits are attributed to the executing task in session logs.
           return await runVerificationCommand({
             command: effectiveCommand,
             cwd: resolvedCwd,
             timeoutMs,
             expectFailure,
             onHeartbeat: recordActivity,
+            taskId,
             sandboxBackend,
             sandboxPolicy,
           });
