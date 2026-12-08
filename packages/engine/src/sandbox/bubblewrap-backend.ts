@@ -1,4 +1,5 @@
 import { exec, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 
 import { detectBwrap } from "./bubblewrap-detect.js";
@@ -24,6 +25,41 @@ export class SandboxUnavailableError extends Error {
     super(message);
     this.name = "SandboxUnavailableError";
   }
+}
+
+/*
+FNXC:WorkspaceSandbox 2026-12-08-10:01:
+KB-068: a sandbox run must not abort because an optional bind source is absent on the host.
+resolvePnpmStorePath and the default policy name paths that legitimately may not exist (a
+reported package-store directory that was never created, minimal images without /lib64 or
+/etc/ca-certificates); bubblewrap exits 1 ("Can't find source path") when argv binds a missing
+source, turning an optional convenience bind into a hard run failure. Measured live: Full Suite
+run 48023287260 shard-2 host repro, backend-shaped argv → bwrap exit 1 against the missing
+reported store path, identical argv filtered to existing paths → exit 0. policyToBwrapArgs
+already owned the correct behavior behind its pathExists seam (default "all paths exist"); the
+backend now wires existsSync through this shared builder at every call site so missing optional
+sources are omitted while binds for existing paths stay byte-identical.
+*/
+export interface BwrapRunArgsContext {
+  cwd: string;
+  pnpmStorePath: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function buildBwrapRunArgs(policy: BubblewrapPolicy, ctx: BwrapRunArgsContext): string[] {
+  return policyToBwrapArgs(policy, {
+    worktreePath: ctx.cwd,
+    repoRootPath: ctx.cwd,
+    pnpmStorePath: ctx.pnpmStorePath,
+    nodeBinPath: process.execPath,
+    homeDir: process.env.HOME ?? "",
+    envSource: ctx.env ?? process.env,
+    pathExists: (path) => existsSync(path),
+  });
+}
+
+function bwrapCommandArgs(policyArgs: string[], command: string): string[] {
+  return [...policyArgs, "--", "/bin/sh", "-lc", command];
 }
 
 export class BubblewrapBackend implements SandboxBackend {
@@ -67,15 +103,12 @@ export class BubblewrapBackend implements SandboxBackend {
   wrapCommand(command: string, options: Pick<SandboxRunOptions, "cwd" | "env">) {
     if (this.useNativeFallback) return null;
     const pnpmStorePath = this.pnpmStorePathByCwd.get(options.cwd) ?? `${process.env.HOME ?? ""}/.local/share/pnpm`;
-    const policyArgs = policyToBwrapArgs(this.policy, {
-      worktreePath: options.cwd,
-      repoRootPath: options.cwd,
+    const policyArgs = buildBwrapRunArgs(this.policy, {
+      cwd: options.cwd,
       pnpmStorePath,
-      nodeBinPath: process.execPath,
-      homeDir: process.env.HOME ?? "",
-      envSource: options.env ?? process.env,
+      env: options.env,
     });
-    return { command: "bwrap", args: [...policyArgs, "--", "/bin/sh", "-lc", command] };
+    return { command: "bwrap", args: bwrapCommandArgs(policyArgs, command) };
   }
 
   async run(command: string, options: SandboxRunOptions): Promise<SandboxRunResult> {
@@ -95,18 +128,14 @@ export class BubblewrapBackend implements SandboxBackend {
     }
 
     const pnpmStorePath = await this.resolvePnpmStorePath(options.cwd);
-    const policyArgs = policyToBwrapArgs(this.policy, {
-      worktreePath: options.cwd,
-      repoRootPath: options.cwd,
+    const policyArgs = buildBwrapRunArgs(this.policy, {
+      cwd: options.cwd,
       pnpmStorePath,
-      nodeBinPath: process.execPath,
-      homeDir: process.env.HOME ?? "",
-      envSource: options.env ?? process.env,
+      env: options.env,
     });
 
     const bwrapPath = detect.path ?? "bwrap";
-    const bwrapArgs = [...policyArgs, "--", "/bin/sh", "-lc", command];
-    return (this.bwrapRunner ?? this.runBwrapSpawn.bind(this))(bwrapPath, bwrapArgs, options);
+    return (this.bwrapRunner ?? this.runBwrapSpawn.bind(this))(bwrapPath, bwrapCommandArgs(policyArgs, command), options);
   }
 
   async runStreaming(command: string, options: SandboxRunStreamingOptions): Promise<SandboxStreamingResult> {
@@ -122,13 +151,10 @@ export class BubblewrapBackend implements SandboxBackend {
     }
 
     const pnpmStorePath = await this.resolvePnpmStorePath(options.cwd);
-    const policyArgs = policyToBwrapArgs(this.policy, {
-      worktreePath: options.cwd,
-      repoRootPath: options.cwd,
+    const policyArgs = buildBwrapRunArgs(this.policy, {
+      cwd: options.cwd,
       pnpmStorePath,
-      nodeBinPath: process.execPath,
-      homeDir: process.env.HOME ?? "",
-      envSource: options.env ?? process.env,
+      env: options.env,
     });
     /*
     FNXC:WorkspaceSandbox 2026-08-22-21:44:
@@ -137,13 +163,7 @@ export class BubblewrapBackend implements SandboxBackend {
     but its shell launches bwrap as the group leader instead of an uncontained
     inner command.
     */
-    return this.nativeBackend.runStreaming(shellCommand(detect.path ?? "bwrap", [
-      ...policyArgs,
-      "--",
-      "/bin/sh",
-      "-lc",
-      command,
-    ]), options);
+    return this.nativeBackend.runStreaming(shellCommand(detect.path ?? "bwrap", bwrapCommandArgs(policyArgs, command)), options);
   }
 
   async dispose(): Promise<void> {

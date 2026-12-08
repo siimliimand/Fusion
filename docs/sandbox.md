@@ -19,6 +19,18 @@ Fusion supports an opt-in Linux sandbox backend using `bubblewrap` (`bwrap`).
 
 - Writable binds (`--bind`): worktree path, pnpm store path, plus configured `allowedWritePaths`
 - Read-only binds (`--ro-bind`): repo root (when distinct), system runtime paths (`/usr`, `/bin`, `/lib`, `/lib64`), TLS/DNS paths, and node binary directory
+
+<!--
+FNXC:WorkspaceSandbox 2026-12-08-11:55:
+KB-068: bind sources that do not exist on disk are omitted from the argv instead of failing the
+run. The backend wires an on-disk existence check through `policyToBwrapArgs()`'s `pathExists`
+seam at every call site, so an absent pnpm store path or an optional system directory on a
+minimal image is skipped rather than aborting `bwrap` with `Can't find source path`. Binds for
+paths that do exist are unchanged.
+-->
+
+Bind sources that do not exist on disk are omitted from the generated argv (existence-filtered), so an absent package-store path or optional system directory no longer aborts the run with `bwrap: Can't find source path …`.
+
 - Temporary filesystem: `--tmpfs /tmp`
 - Working directory: `--chdir <worktreePath>`
 - Network isolation: `allowNetwork=false` adds `--unshare-net`
@@ -40,9 +52,15 @@ Use `fusionWorktreePreset(ctx)` to get the standard Fusion-friendly defaults:
 - pnpm store writable
 - `.fusion/` compatibility metadata and task artifacts are not added to writable mounts
 
+### Integration test
+
+The engine's real-bubblewrap integration test (`BubblewrapBackend > runs real bubblewrap hello integration`) executes real detection and the real backend with no module mocks. It is gated on a functional environment probe — a raw minimal sandbox invocation that answers whether the host can create a bubblewrap sandbox at all — never on binary presence alone and never on the backend's own argv, so sandbox-code regressions still fail loudly. On capable Linux hosts it must run (not skip) and pass; on hosts without bubblewrap, without usable user namespaces, or on non-Linux platforms it skips with a recorded reason.
+
 ### Troubleshooting
 
 If you see `bwrap: setting up uid map: Permission denied`, unprivileged user namespaces may be disabled by host policy/kernel settings. Enable user namespaces or use `sandbox.backend = "native"` as a fallback.
+
+Optional bind sources (the resolved package-store path, `/lib64`, `/etc/ca-certificates`, `/etc/ssl` on minimal images) that are absent on the host are omitted from the argv automatically; if a **required** input is missing, expand `allowedReadPaths`/`allowedWritePaths`.
 
 ### Related settings
 
