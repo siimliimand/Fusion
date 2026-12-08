@@ -1,0 +1,78 @@
+diff --git a/dist/utils/json-parse.js b/dist/utils/json-parse.js
+index 82e105cb6..53d02027b 100644
+--- a/dist/utils/json-parse.js
++++ b/dist/utils/json-parse.js
+@@ -25,7 +25,35 @@ function escapeControlCharacter(char) {
+  * - escaping raw control characters inside strings
+  * - doubling backslashes before invalid escape characters
+  */
++/*
++FNXC:JsonRepairInputCap 2026-12-08-06:31:
++FIX-12a (KB-001): bound upstream JSON-stream repair so a degenerate agent stream cannot wedge the
++dashboard event loop. The 2026-11-05 production incident showed a large malformed streaming
++tool-call argument re-running this O(n) whole-buffer repair and partial-parse chain on every
++toolcall_delta, pegging the event loop at 100% CPU for hours until an operator restart. Each
++exported entry below now throws a typed JsonRepairInputTooLargeError BEFORE any parse or repair
++work once the input exceeds the 2 MiB char cap. In parseStreamingJson the gate sits after the
++existing falsy/empty guard, so empty and undefined input still return {} and pi-ai's own
++assistant-message-frame.js call with "" stays valid; the throw originates at the entry itself —
++outside the internal catch chain — so it propagates to callers instead of being swallowed into a
++silent empty arguments object. Sub-cap behavior is byte-identical to upstream 1.1.0.
++*/
++const JSON_REPAIR_INPUT_CAP_CHARS = 2e6;
++export class JsonRepairInputTooLargeError extends Error {
++    constructor(inputLength) {
++        super(`JSON repair input too large: ${inputLength} chars exceeds the ${JSON_REPAIR_INPUT_CAP_CHARS} char cap; refusing unbounded repair/partial-parse work per stream delta`);
++        this.name = "JsonRepairInputTooLargeError";
++        this.inputLength = inputLength;
++        this.cap = JSON_REPAIR_INPUT_CAP_CHARS;
++    }
++}
++function assertJsonRepairInputWithinCap(json) {
++    if (typeof json === "string" && json.length > JSON_REPAIR_INPUT_CAP_CHARS) {
++        throw new JsonRepairInputTooLargeError(json.length);
++    }
++}
+ export function repairJson(json) {
++    assertJsonRepairInputWithinCap(json);
+     let repaired = "";
+     let inString = false;
+     for (let index = 0; index < json.length; index++) {
+@@ -69,6 +97,7 @@ export function repairJson(json) {
+     return repaired;
+ }
+ export function parseJsonWithRepair(json) {
++    assertJsonRepairInputWithinCap(json);
+     try {
+         return JSON.parse(json);
+     }
+@@ -91,6 +120,7 @@ export function parseStreamingJson(partialJson) {
+     if (!partialJson || partialJson.trim() === "") {
+         return {};
+     }
++    assertJsonRepairInputWithinCap(partialJson);
+     try {
+         return parseJsonWithRepair(partialJson);
+     }
+diff --git a/dist/utils/json-parse.d.ts b/dist/utils/json-parse.d.ts
+index 6d7935322..383329065 100644
+--- a/dist/utils/json-parse.d.ts
++++ b/dist/utils/json-parse.d.ts
+@@ -4,6 +4,17 @@
+  * - doubling backslashes before invalid escape characters
+  */
+ export declare function repairJson(json: string): string;
++/*
++FNXC:JsonRepairInputCap 2026-12-08-06:31:
++FIX-12a (KB-001): every entry in this module refuses inputs above the 2 MiB char cap with this
++typed error before any parse/repair work, so a degenerate agent stream fails fast instead of
++wedging the dashboard event loop (2026-11-05 production incident).
++*/
++export declare class JsonRepairInputTooLargeError extends Error {
++    readonly inputLength: number;
++    readonly cap: number;
++    constructor(inputLength: number);
++}
+ export declare function parseJsonWithRepair<T>(json: string): T;
+ /**
+  * Attempts to parse potentially incomplete JSON during streaming.

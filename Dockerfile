@@ -45,10 +45,20 @@ COPY plugins/fusion-plugin-claude-runtime/package.json ./plugins/fusion-plugin-c
 COPY plugins/fusion-plugin-omp-runtime/package.json ./plugins/fusion-plugin-omp-runtime/package.json
 COPY plugins/fusion-plugin-quality/package.json ./plugins/fusion-plugin-quality/package.json
 COPY plugins/fusion-plugin-agent-browser/package.json ./plugins/fusion-plugin-agent-browser/package.json
+COPY plugins/fusion-plugin-antigravity-runtime/package.json ./plugins/fusion-plugin-antigravity-runtime/package.json
 COPY plugins/fusion-plugin-whatsapp-chat/package.json ./plugins/fusion-plugin-whatsapp-chat/package.json
 COPY plugins/fusion-plugin-roadmap/package.json ./plugins/fusion-plugin-roadmap/package.json
 COPY plugins/fusion-plugin-even-realities-glasses/package.json ./plugins/fusion-plugin-even-realities-glasses/package.json
 COPY plugins/fusion-plugin-reports/package.json ./plugins/fusion-plugin-reports/package.json
+
+# FNXC:DockerPatches 2026-12-08-06:31: pnpm applies registered patches during install and
+# `pnpm install --frozen-lockfile` hard-fails with ERR_PNPM_PATCH_FILE_NOT_FOUND when the
+# lockfile's patchedDependencies reference patch files absent from the install context
+# (KB-001 FIX-12a added patches/ for the pi-ai / pi-coding-agent JSON-repair input cap).
+# .dockerignore does not exclude patches/, so copying it here keeps the frozen manifest-only
+# install working before full source lands via `COPY . .` — same prerequisite shape as the
+# FNXC:DockerBuild manifest copies above.
+COPY patches/ ./patches/
 
 RUN pnpm install --frozen-lockfile
 
@@ -164,6 +174,12 @@ COPY packages/cli/package.json ./packages/cli/package.json
 COPY packages/core/package.json ./packages/core/package.json
 COPY packages/dashboard/package.json ./packages/dashboard/package.json
 COPY packages/engine/package.json ./packages/engine/package.json
+
+# FNXC:DockerPatches 2026-12-08-06:31: the runner's filtered production install resolves the
+# patched closure too (its @runfusion/fusion filter includes @earendil-works/pi-ai and
+# @earendil-works/pi-coding-agent), so the same patches/ prerequisite applies here — without it
+# the frozen prod install fails with ERR_PNPM_PATCH_FILE_NOT_FOUND exactly like the builder.
+COPY patches/ ./patches/
 
 RUN pnpm install --frozen-lockfile --prod \
   --filter @runfusion/fusion

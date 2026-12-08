@@ -49,6 +49,18 @@ overrides:
   '@earendil-works/pi-codemode': 1.1.0
   '@earendil-works/pi-telemetry': 1.1.0
   '@earendil-works/pi-tui': 1.1.0
+# FNXC:JsonRepairInputCap 2026-12-08-06:31:
+# FIX-12a (KB-001): bound @earendil-works/pi-ai and @earendil-works/pi-coding-agent JSON-stream
+# repair inputs at a 2 MiB char cap with a typed JsonRepairInputTooLargeError so a degenerate
+# agent tool-call stream cannot wedge the dashboard event loop (2026-11-05 production incident:
+# unbounded whole-buffer repair/partial-parse work per toolcall_delta pegged the loop at 100%
+# CPU for hours). Keys are version-pinned and cover every peer-variant instance of each version
+# in the lockfile. Registered here (pnpm 10.33.0 accepts package.json pnpm.patchedDependencies
+# too); the frozen-lockfile Docker installs therefore need patches/ COPYed into both install
+# contexts before `pnpm install --frozen-lockfile` runs (see Dockerfile FNXC:DockerPatches).
+patchedDependencies:
+  '@earendil-works/pi-ai@1.1.0': patches/earendil-pi-ai-1.1.0-json-repair-input-cap.patch
+  '@earendil-works/pi-coding-agent@1.1.0': patches/earendil-pi-coding-agent-1.1.0-json-repair-input-cap.patch
 # FNXC:DesktopEmbeddedPostgres 2026-07-14-09:30:
 # Desktop release jobs cross-build Intel and ARM64 artifacts on one host. Install
 # optional native payloads for both CPU families on the current OS so each
